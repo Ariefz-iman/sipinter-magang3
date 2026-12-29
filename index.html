@@ -2496,6 +2496,11 @@
           fbApp = firebase.app();
         }
         firestore = firebase.firestore();
+        try {
+          firestore.settings({ experimentalAutoDetectLongPolling: true });
+        } catch (settingsErr) {
+          console.warn('Firestore settings warning:', settingsErr);
+        }
 
         updateCloudStatus('connecting', 'Menghubungkan Cloud...');
         setupFirestoreRealtimeListeners();
@@ -2545,6 +2550,136 @@
         }
         if (loginDot) loginDot.className = 'w-2 h-2 rounded-full bg-amber-500 animate-pulse';
         if (loginText) loginText.innerText = label || 'Menghubungkan Cloud...';
+      }
+    }
+
+    const CI_EVAL_FIELDS = ['kehadiran', 'kinerja', 'kompetensi', 'lapCI', 'statusCI', 'signerCI', 'signatureCI', 'ciSubmittedAt', 'ciUpdatedAt'];
+    const DOSEN_EVAL_FIELDS = ['responsi', 'lapDosen', 'statusDosen', 'signerDosen', 'signatureDosen', 'dosenSubmittedAt', 'dosenUpdatedAt'];
+
+    function hasNonEmptyEvalMap(obj) {
+      return !!(obj && typeof obj === 'object' && Object.keys(obj).length > 0);
+    }
+
+    function hasAnyCIContent(rec) {
+      if (!rec || typeof rec !== 'object') return false;
+      return Boolean(
+        rec.statusCI === 'SUBMITTED' ||
+        (typeof rec.kehadiran === 'number' && rec.kehadiran > 0) ||
+        hasNonEmptyEvalMap(rec.kinerja) ||
+        hasNonEmptyEvalMap(rec.kompetensi) ||
+        hasNonEmptyEvalMap(rec.lapCI) ||
+        (typeof rec.signerCI === 'string' && rec.signerCI.trim() !== '') ||
+        (typeof rec.signatureCI === 'string' && rec.signatureCI.trim() !== '')
+      );
+    }
+
+    function hasAnyDosenContent(rec) {
+      if (!rec || typeof rec !== 'object') return false;
+      return Boolean(
+        rec.statusDosen === 'SUBMITTED' ||
+        hasNonEmptyEvalMap(rec.responsi) ||
+        hasNonEmptyEvalMap(rec.lapDosen) ||
+        (typeof rec.signerDosen === 'string' && rec.signerDosen.trim() !== '') ||
+        (typeof rec.signatureDosen === 'string' && rec.signatureDosen.trim() !== '')
+      );
+    }
+
+    function buildScopedEvalPayload(nim, record, scope = 'ALL') {
+      const payload = { nim };
+      const fields = scope === 'CI'
+        ? CI_EVAL_FIELDS
+        : scope === 'DOSEN'
+          ? DOSEN_EVAL_FIELDS
+          : [...CI_EVAL_FIELDS, ...DOSEN_EVAL_FIELDS];
+      fields.forEach(k => {
+        if (record && record[k] !== undefined) {
+          payload[k] = record[k];
+        }
+      });
+      return payload;
+    }
+
+    function pickEvalSide(localRec, cloudRec, fields, isDirty, hasContentFn, updatedAtKey, statusKey) {
+      const localHas = hasContentFn(localRec);
+      const cloudHas = hasContentFn(cloudRec);
+
+      if (isDirty) {
+        return { source: localRec || {}, pushToCloud: false, changedFromLocal: false };
+      }
+      if (localHas && !cloudHas) {
+        return { source: localRec, pushToCloud: true, changedFromLocal: false };
+      }
+      if (!localHas && cloudHas) {
+        return { source: cloudRec, pushToCloud: false, changedFromLocal: true };
+      }
+      if (!localHas && !cloudHas) {
+        const differs = cloudRec ? fields.some(k => JSON.stringify(localRec?.[k]) !== JSON.stringify(cloudRec[k])) : false;
+        return { source: cloudRec || localRec || {}, pushToCloud: false, changedFromLocal: differs };
+      }
+
+      const localTime = Date.parse(localRec?.[updatedAtKey] || '') || 0;
+      const cloudTime = Date.parse(cloudRec?.[updatedAtKey] || '') || 0;
+      if (localTime > cloudTime) {
+        return { source: localRec, pushToCloud: true, changedFromLocal: false };
+      }
+      if (cloudTime > localTime) {
+        return { source: cloudRec, pushToCloud: false, changedFromLocal: true };
+      }
+
+      const localSub = localRec?.[statusKey] === 'SUBMITTED';
+      const cloudSub = cloudRec?.[statusKey] === 'SUBMITTED';
+      if (localSub && !cloudSub) {
+        return { source: localRec, pushToCloud: true, changedFromLocal: false };
+      }
+      const differs = fields.some(k => JSON.stringify(localRec?.[k]) !== JSON.stringify(cloudRec?.[k]));
+      return { source: cloudRec, pushToCloud: false, changedFromLocal: differs };
+    }
+
+    function mergeEvaluationFromCloud(nim, localRec, cloudRec) {
+      const base = { nim, ...(cloudRec || {}), ...(localRec || {}) };
+      const ciDirty = (nim === activeCINim && ciFormDirty);
+      const dosenDirty = (nim === activeDosenNim && dosenFormDirty);
+
+      const ciPick = pickEvalSide(localRec, cloudRec, CI_EVAL_FIELDS, ciDirty, hasAnyCIContent, 'ciUpdatedAt', 'statusCI');
+      const dosenPick = pickEvalSide(localRec, cloudRec, DOSEN_EVAL_FIELDS, dosenDirty, hasAnyDosenContent, 'dosenUpdatedAt', 'statusDosen');
+
+      CI_EVAL_FIELDS.forEach(k => {
+        if (ciPick.source && ciPick.source[k] !== undefined) {
+          base[k] = ciPick.source[k];
+        } else if (cloudRec && cloudRec[k] === undefined && localRec?.[k] === undefined) {
+          delete base[k];
+        }
+      });
+
+      DOSEN_EVAL_FIELDS.forEach(k => {
+        if (dosenPick.source && dosenPick.source[k] !== undefined) {
+          base[k] = dosenPick.source[k];
+        } else if (cloudRec && cloudRec[k] === undefined && localRec?.[k] === undefined) {
+          delete base[k];
+        }
+      });
+
+      return {
+        merged: base,
+        changed: ciPick.changedFromLocal || dosenPick.changedFromLocal,
+        pushCI: ciPick.pushToCloud,
+        pushDosen: dosenPick.pushToCloud
+      };
+    }
+
+    function refreshAllEvaluationViews() {
+      renderRekapTable();
+      const analyticsTab = document.getElementById('tab-analytics');
+      if (analyticsTab && !analyticsTab.classList.contains('hidden')) {
+        renderAnalyticsDashboard();
+      }
+      const ciSelect = document.getElementById('ci-student-select');
+      if (ciSelect && ciSelect.value && !ciFormDirty) {
+        loadStudentToCIForm();
+      }
+      const dosenSelect = document.getElementById('dosen-student-select');
+      if (dosenSelect && dosenSelect.value && !dosenFormDirty) {
+        loadStudentToDosenForm();
       }
     }
 
@@ -2659,82 +2794,72 @@
         console.warn('Listener hospitals error:', err);
       });
 
-      // 4. Sinkronisasi Penilaian (Evaluations)
+      // 4. Sinkronisasi Penilaian (Evaluations) - Merge aman per peran (CI & Dosen tidak saling menimpa)
       firestore.collection('sipinter_evaluations_magang3').onSnapshot(snapshot => {
-        if (!snapshot.empty) {
-          const currentEvals = getStoredData();
-          let changed = false;
-          snapshot.forEach(docSnap => {
-            const data = docSnap.data();
-            const nim = docSnap.id;
-            if (data && typeof data.signerDosen === 'string') {
-              const sNorm = normalizeLecturerText(data.signerDosen);
-              if (sNorm.changed) {
-                data.signerDosen = sNorm.value;
-                if (!(nim === activeDosenNim && dosenFormDirty)) {
-                  firestore.collection('sipinter_evaluations_magang3').doc(nim).update({
-                    signerDosen: data.signerDosen
-                  }).catch(console.error);
-                }
+        const currentEvals = getStoredData();
+        let changed = false;
+        const seenNims = new Set();
+
+        snapshot.forEach(docSnap => {
+          const data = docSnap.data();
+          const nim = docSnap.id;
+          seenNims.add(nim);
+
+          if (data && typeof data.signerDosen === 'string') {
+            const sNorm = normalizeLecturerText(data.signerDosen);
+            if (sNorm.changed) {
+              data.signerDosen = sNorm.value;
+              if (!(nim === activeDosenNim && dosenFormDirty)) {
+                firestore.collection('sipinter_evaluations_magang3').doc(nim).set({
+                  signerDosen: data.signerDosen
+                }, { merge: true }).catch(console.error);
               }
             }
-            const localRec = currentEvals[nim];
-
-            // Cek apakah data lokal memiliki isian nilai (draft/submitted)
-            const localHasContent = localRec && (
-              (localRec.responsi && Object.keys(localRec.responsi).length > 0) ||
-              (localRec.lapDosen && Object.keys(localRec.lapDosen).length > 0) ||
-              (localRec.kinerja && Object.keys(localRec.kinerja).length > 0) ||
-              (localRec.kompetensi && Object.keys(localRec.kompetensi).length > 0) ||
-              (localRec.lapCI && Object.keys(localRec.lapCI).length > 0) ||
-              (localRec.signerDosen && localRec.signerDosen.trim() !== '') ||
-              (localRec.signerCI && localRec.signerCI.trim() !== '')
-            );
-
-            // Cek apakah data cloud memiliki isian nilai
-            const cloudHasContent = data && (
-              (data.responsi && Object.keys(data.responsi).length > 0) ||
-              (data.lapDosen && Object.keys(data.lapDosen).length > 0) ||
-              (data.kinerja && Object.keys(data.kinerja).length > 0) ||
-              (data.kompetensi && Object.keys(data.kompetensi).length > 0) ||
-              (data.lapCI && Object.keys(data.lapCI).length > 0) ||
-              (data.signerDosen && data.signerDosen.trim() !== '') ||
-              (data.signerCI && data.signerCI.trim() !== '')
-            );
-
-            // Jika lokal punya isian (draft) sedangkan cloud kosong/template default, JANGAN timpa lokal!
-            if (localHasContent && !cloudHasContent) {
-              console.log(`[Draft Protection] Mempertahankan draft lokal untuk NIM ${nim} dan menyinkronkan ke cloud.`);
-              firestore.collection('sipinter_evaluations_magang3').doc(nim).set({
-                ...localRec,
-                updatedAt: firebase.firestore.FieldValue.serverTimestamp()
-              }).catch(console.error);
-            } else if (
-              !(nim === activeCINim && ciFormDirty) &&
-              !(nim === activeDosenNim && dosenFormDirty) &&
-              JSON.stringify(currentEvals[nim]) !== JSON.stringify(data)
-            ) {
-              currentEvals[nim] = data;
-              changed = true;
-            }
-          });
-
-          if (changed && pendingCloudWrites === 0 && !isWritingToCloud) {
-            localStorage.setItem(EVALUATION_STORAGE_KEY, JSON.stringify(currentEvals));
-            renderRekapTable();
-            if (typeof currentNIM !== 'undefined' && currentNIM) {
-              if (typeof populateStudentDataCI === 'function') populateStudentDataCI(currentNIM);
-              if (typeof populateStudentDataDosen === 'function') populateStudentDataDosen(currentNIM);
-            }
           }
-        } else {
-          const localEvals = getStoredData();
-          Object.keys(localEvals).forEach(nim => {
-            firestore.collection('sipinter_evaluations_magang3').doc(nim).set(localEvals[nim]).catch(console.error);
-          });
+
+          const localRec = currentEvals[nim];
+          const res = mergeEvaluationFromCloud(nim, localRec, data);
+
+          if (res.changed) {
+            currentEvals[nim] = res.merged;
+            changed = true;
+          } else if (!localRec && data) {
+            currentEvals[nim] = res.merged;
+            changed = true;
+          }
+
+          if (res.pushCI) {
+            console.log(`[Draft Protection] Menyinkronkan bagian CI lokal untuk NIM ${nim} ke cloud.`);
+            syncEvaluationToCloud(nim, res.merged, 'CI');
+          }
+          if (res.pushDosen) {
+            console.log(`[Draft Protection] Menyinkronkan bagian Dosen lokal untuk NIM ${nim} ke cloud.`);
+            syncEvaluationToCloud(nim, res.merged, 'DOSEN');
+          }
+        });
+
+        // Pastikan catatan lokal yang belum punya dokumen sama sekali di Firestore tetap terunggah
+        Object.keys(currentEvals).forEach(nim => {
+          if (seenNims.has(nim)) return;
+          const localRec = currentEvals[nim];
+          if (hasAnyCIContent(localRec)) {
+            syncEvaluationToCloud(nim, localRec, 'CI');
+          }
+          if (hasAnyDosenContent(localRec)) {
+            syncEvaluationToCloud(nim, localRec, 'DOSEN');
+          }
+        });
+
+        if (changed) {
+          localStorage.setItem(EVALUATION_STORAGE_KEY, JSON.stringify(currentEvals));
+          refreshAllEvaluationViews();
+        }
+        if (!isWritingToCloud) {
+          updateCloudStatus('online', 'Cloud Firestore Live ✓');
         }
       }, err => {
         console.warn('Listener evaluations error:', err);
+        updateCloudStatus('error', err.code === 'permission-denied' ? 'Atur Rules Firestore' : 'Gagal Muat Nilai Cloud');
       });
     }
 
@@ -2761,16 +2886,23 @@
       });
     }
 
-    function syncEvaluationToCloud(nim, evalRecord) {
-      if (!firestore || !nim || !evalRecord) return;
+    function syncEvaluationToCloud(nim, evalRecord, scope = 'ALL', indicatorRole = null) {
+      if (!nim || !evalRecord) return;
+      if (!firestore) {
+        if (indicatorRole) showAutoSaveIndicator(indicatorRole, 'error');
+        return;
+      }
       pendingCloudWrites++;
       isWritingToCloud = true;
       updateCloudStatus('syncing', 'Menyimpan Nilai...');
+      if (indicatorRole) showAutoSaveIndicator(indicatorRole, 'syncing');
 
+      const scopedPayload = buildScopedEvalPayload(nim, evalRecord, scope);
       firestore.collection('sipinter_evaluations_magang3').doc(nim).set({
-        ...evalRecord,
+        ...scopedPayload,
         updatedAt: firebase.firestore.FieldValue.serverTimestamp()
-      }).then(() => {
+      }, { merge: true }).then(() => {
+        if (indicatorRole) showAutoSaveIndicator(indicatorRole, 'cloud');
         setTimeout(() => {
           pendingCloudWrites = Math.max(0, pendingCloudWrites - 1);
           isWritingToCloud = pendingCloudWrites > 0;
@@ -2780,39 +2912,114 @@
         pendingCloudWrites = Math.max(0, pendingCloudWrites - 1);
         isWritingToCloud = pendingCloudWrites > 0;
         console.error('Gagal simpan nilai ke Firestore:', err);
+        if (indicatorRole) showAutoSaveIndicator(indicatorRole, 'error');
         updateCloudStatus('error', 'Gagal Simpan Nilai');
       });
     }
 
-    function manualTriggerCloudSync() {
+    async function manualTriggerCloudSync() {
       if (!firestore) {
         alert('Database Cloud Firestore belum terhubung.\n\nSistem saat ini tetap berjalan aman menggunakan penyimpanan lokal (LocalStorage).');
         return;
       }
 
-      if (!confirm('🔄 Sinkronisasi Manual Cloud Database:\n\nUnggah seluruh data lokal saat ini (Mahasiswa, Akun Penilai, dan Nilai) ke Cloud Firestore sekarang?')) {
+      flushCIAutoSave();
+      flushDosenAutoSave();
+
+      if (!confirm('🔄 Sinkronisasi Dua Arah Cloud Database:\n\nAmbil data terbaru dari Cloud Firestore dan gabungkan dengan data lokal yang belum terkirim (tanpa menimpa nilai penilai lain). Lanjutkan?')) {
         return;
       }
 
-      updateCloudStatus('syncing', 'Mengunggah Semua Data...');
-      const students = getStudents();
-      const users = getUsers();
-      const hospitals = getHospitals();
-      const evaluations = getStoredData();
+      updateCloudStatus('syncing', 'Menyinkronkan Cloud...');
+      try {
+        const getServerDoc = async (ref) => {
+          try { return await ref.get({ source: 'server' }); }
+          catch (_) { return await ref.get(); }
+        };
 
-      Promise.all([
-        firestore.collection('sipinter_config_magang3').doc('students').set({ list: students, updatedAt: firebase.firestore.FieldValue.serverTimestamp() }),
-        firestore.collection('sipinter_config_magang3').doc('users').set({ list: users, updatedAt: firebase.firestore.FieldValue.serverTimestamp() }),
-        firestore.collection('sipinter_config_magang3').doc('hospitals').set({ list: hospitals, updatedAt: firebase.firestore.FieldValue.serverTimestamp() }),
-        ...Object.keys(evaluations).map(nim => firestore.collection('sipinter_evaluations_magang3').doc(nim).set(evaluations[nim]))
-      ]).then(() => {
+        const [studSnap, userSnap, hospSnap, evalSnap] = await Promise.all([
+          getServerDoc(firestore.collection('sipinter_config_magang3').doc('students')),
+          getServerDoc(firestore.collection('sipinter_config_magang3').doc('users')),
+          getServerDoc(firestore.collection('sipinter_config_magang3').doc('hospitals')),
+          getServerDoc(firestore.collection('sipinter_evaluations_magang3'))
+        ]);
+
+        if (studSnap.exists && Array.isArray(studSnap.data()?.list) && !isLegacyMagang1Data(studSnap.data().list) && studSnap.data().list.length === 72) {
+          const cNorm = normalizeLecturerText(JSON.stringify(studSnap.data().list));
+          localStorage.setItem(STUDENTS_STORAGE_KEY, cNorm.value);
+        }
+        if (userSnap.exists && Array.isArray(userSnap.data()?.list) && !isLegacyMagang1Data(userSnap.data().list)) {
+          const uNorm = normalizeLecturerText(JSON.stringify(userSnap.data().list));
+          localStorage.setItem(USERS_STORAGE_KEY, uNorm.value);
+        }
+        if (hospSnap.exists && Array.isArray(hospSnap.data()?.list) && !isLegacyMagang1Data(hospSnap.data().list) && hospSnap.data().list.length === 7) {
+          localStorage.setItem(HOSPITALS_STORAGE_KEY, JSON.stringify(hospSnap.data().list));
+        }
+
+        const currentEvals = getStoredData();
+        const seenNims = new Set();
+        const pushPromises = [];
+        let pulledCount = 0;
+        let pushedCount = 0;
+
+        evalSnap.forEach(docSnap => {
+          const data = docSnap.data();
+          const nim = docSnap.id;
+          seenNims.add(nim);
+          const res = mergeEvaluationFromCloud(nim, currentEvals[nim], data);
+          if (res.changed || !currentEvals[nim]) {
+            currentEvals[nim] = res.merged;
+            pulledCount++;
+          }
+          if (res.pushCI) {
+            pushedCount++;
+            pushPromises.push(firestore.collection('sipinter_evaluations_magang3').doc(nim).set({
+              ...buildScopedEvalPayload(nim, res.merged, 'CI'),
+              updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+            }, { merge: true }));
+          }
+          if (res.pushDosen) {
+            pushedCount++;
+            pushPromises.push(firestore.collection('sipinter_evaluations_magang3').doc(nim).set({
+              ...buildScopedEvalPayload(nim, res.merged, 'DOSEN'),
+              updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+            }, { merge: true }));
+          }
+        });
+
+        Object.keys(currentEvals).forEach(nim => {
+          if (seenNims.has(nim)) return;
+          const localRec = currentEvals[nim];
+          if (hasAnyCIContent(localRec)) {
+            pushedCount++;
+            pushPromises.push(firestore.collection('sipinter_evaluations_magang3').doc(nim).set({
+              ...buildScopedEvalPayload(nim, localRec, 'CI'),
+              updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+            }, { merge: true }));
+          }
+          if (hasAnyDosenContent(localRec)) {
+            pushedCount++;
+            pushPromises.push(firestore.collection('sipinter_evaluations_magang3').doc(nim).set({
+              ...buildScopedEvalPayload(nim, localRec, 'DOSEN'),
+              updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+            }, { merge: true }));
+          }
+        });
+
+        if (pushPromises.length > 0) {
+          await Promise.all(pushPromises);
+        }
+
+        localStorage.setItem(EVALUATION_STORAGE_KEY, JSON.stringify(currentEvals));
+        syncAllComponents();
+        refreshAllEvaluationViews();
         updateCloudStatus('online', 'Cloud Firestore Live ✓');
-        alert('✅ Sinkronisasi Berhasil!\n\nSeluruh data mahasiswa, akun, dan nilai telah terunggah ke Cloud Firestore.');
-      }).catch(err => {
-        console.error('Gagal sinkronisasi massal:', err);
-        alert('Gagal sinkronisasi ke cloud: ' + err.message + '\n\nPastikan aturan Firestore Rules Anda telah mengizinkan read/write (Test mode).');
+        alert(`✅ Sinkronisasi Berhasil!\n\n• Pembaruan dari Cloud: ${pulledCount} data mahasiswa\n• Pengiriman data lokal ke Cloud: ${pushedCount} bagian nilai`);
+      } catch (err) {
+        console.error('Gagal sinkronisasi dua arah:', err);
+        alert('Gagal sinkronisasi ke cloud: ' + err.message + '\n\nPastikan koneksi internet stabil dan aturan Firestore Rules mengizinkan akses.');
         updateCloudStatus('error', 'Cek Izin Firestore');
-      });
+      }
     }
 
     // -------------------------------------------------------------
@@ -6091,14 +6298,28 @@
     }
 
     const autoSaveFadeTimers = {};
-    function showAutoSaveIndicator(role) {
+    function showAutoSaveIndicator(role, status = 'cloud') {
       const el = document.getElementById(`${role}-autosave-indicator`);
       if (!el) return;
-      el.classList.remove('hidden');
       if (autoSaveFadeTimers[role]) clearTimeout(autoSaveFadeTimers[role]);
-      autoSaveFadeTimers[role] = setTimeout(() => {
-        el.classList.add('hidden');
-      }, 2200);
+
+      if (status === 'syncing') {
+        el.innerText = '⏳ Menyimpan ke Cloud...';
+        el.className = 'text-[10px] font-bold text-amber-700 bg-amber-50 px-2 py-0.5 rounded border border-amber-200';
+      } else if (status === 'error') {
+        el.innerText = '⚠ Tersimpan Lokal (Cloud gagal)';
+        el.className = 'text-[10px] font-bold text-rose-700 bg-rose-50 px-2 py-0.5 rounded border border-rose-200';
+        autoSaveFadeTimers[role] = setTimeout(() => {
+          el.classList.add('hidden');
+        }, 5000);
+        return;
+      } else {
+        el.innerText = '✓ Tersimpan ke Cloud';
+        el.className = 'text-[10px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200';
+        autoSaveFadeTimers[role] = setTimeout(() => {
+          el.classList.add('hidden');
+        }, 2500);
+      }
     }
 
     function collectCIFormToRecord(rec, isFinal) {
@@ -6149,9 +6370,10 @@
       data[nim] = rec;
       saveStoredData(data);
       ciFormDirty = false;
-      showAutoSaveIndicator('ci');
       if (syncCloudNow) {
-        syncEvaluationToCloud(nim, rec);
+        syncEvaluationToCloud(nim, rec, 'CI', 'ci');
+      } else {
+        showAutoSaveIndicator('ci', 'syncing');
       }
     }
 
@@ -6163,7 +6385,7 @@
       const rec = collectCIFormToRecord(data[targetNim] || {}, null);
       data[targetNim] = rec;
       saveStoredData(data);
-      showAutoSaveIndicator('ci');
+      showAutoSaveIndicator('ci', 'syncing');
 
       // Debounce sinkronisasi ke Firestore
       if (autoSaveCITimer) clearTimeout(autoSaveCITimer);
@@ -6211,7 +6433,7 @@
 
       data[nim] = rec;
       saveStoredData(data);
-      syncEvaluationToCloud(nim, rec);
+      syncEvaluationToCloud(nim, rec, 'CI', 'ci');
       ciFormDirty = false;
       loadStudentToCIForm();
       clearCIValidationMarks();
@@ -6572,9 +6794,10 @@
       data[nim] = rec;
       saveStoredData(data);
       dosenFormDirty = false;
-      showAutoSaveIndicator('dosen');
       if (syncCloudNow) {
-        syncEvaluationToCloud(nim, rec);
+        syncEvaluationToCloud(nim, rec, 'DOSEN', 'dosen');
+      } else {
+        showAutoSaveIndicator('dosen', 'syncing');
       }
     }
 
@@ -6585,7 +6808,7 @@
       const rec = collectDosenFormToRecord(data[targetNim] || {}, null);
       data[targetNim] = rec;
       saveStoredData(data);
-      showAutoSaveIndicator('dosen');
+      showAutoSaveIndicator('dosen', 'syncing');
 
       if (autoSaveDosenTimer) clearTimeout(autoSaveDosenTimer);
       autoSaveDosenTimer = setTimeout(() => {
@@ -6632,7 +6855,7 @@
 
       data[nim] = rec;
       saveStoredData(data);
-      syncEvaluationToCloud(nim, rec);
+      syncEvaluationToCloud(nim, rec, 'DOSEN', 'dosen');
       dosenFormDirty = false;
       loadStudentToDosenForm();
       clearDosenValidationMarks();
@@ -7258,7 +7481,7 @@
             </div>
           `;
         } else {
-          const hasDraft = (rec.kehadiran > 0 || Object.keys(rec.kinerja || {}).length > 0 || Object.keys(rec.kompetensi || {}).length > 0);
+          const hasDraft = (rec.kehadiran > 0 || Object.keys(rec.kinerja || {}).length > 0 || Object.keys(rec.kompetensi || {}).length > 0 || Object.keys(rec.lapCI || {}).length > 0);
           ciBadgeHtml = hasDraft ? `
             <span class="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-semibold bg-amber-50 text-amber-700 border border-amber-200">
               🟡 Draft / Belum Final
@@ -7744,6 +7967,16 @@
         window.addEventListener('beforeunload', () => {
           flushCIAutoSave();
           flushDosenAutoSave();
+        });
+        window.addEventListener('pagehide', () => {
+          flushCIAutoSave();
+          flushDosenAutoSave();
+        });
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState === 'hidden') {
+            flushCIAutoSave();
+            flushDosenAutoSave();
+          }
         });
 
         window.addEventListener('resize', () => {
