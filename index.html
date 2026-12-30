@@ -2483,6 +2483,7 @@
     let autoSaveCITimer = null;
     let autoSaveDosenTimer = null;
     let evaluationsMemoryCache = null;
+    let hasInitialEvaluationsSnapshot = false;
 
     function safeSetLocalStorage(key, value) {
       try {
@@ -2551,7 +2552,7 @@
         }
         firestore = firebase.firestore();
         try {
-          firestore.settings({ experimentalAutoDetectLongPolling: true });
+          firestore.settings({ experimentalAutoDetectLongPolling: true, merge: true });
         } catch (settingsErr) {
           console.warn('Firestore settings warning:', settingsErr);
         }
@@ -2671,6 +2672,15 @@
         return { source: cloudRec || localRec || {}, pushToCloud: false, changedFromLocal: differs };
       }
 
+      const localSub = localRec?.[statusKey] === 'SUBMITTED';
+      const cloudSub = cloudRec?.[statusKey] === 'SUBMITTED';
+      if (localSub && !cloudSub) {
+        return { source: localRec, pushToCloud: true, changedFromLocal: false };
+      }
+      if (!localSub && cloudSub) {
+        return { source: cloudRec, pushToCloud: false, changedFromLocal: true };
+      }
+
       const localTime = Date.parse(localRec?.[updatedAtKey] || '') || 0;
       const cloudTime = Date.parse(cloudRec?.[updatedAtKey] || '') || 0;
       if (localTime > cloudTime) {
@@ -2680,11 +2690,6 @@
         return { source: cloudRec, pushToCloud: false, changedFromLocal: true };
       }
 
-      const localSub = localRec?.[statusKey] === 'SUBMITTED';
-      const cloudSub = cloudRec?.[statusKey] === 'SUBMITTED';
-      if (localSub && !cloudSub) {
-        return { source: localRec, pushToCloud: true, changedFromLocal: false };
-      }
       const differs = fields.some(k => JSON.stringify(localRec?.[k]) !== JSON.stringify(cloudRec?.[k]));
       return { source: cloudRec, pushToCloud: false, changedFromLocal: differs };
     }
@@ -2788,7 +2793,11 @@
             updatedAt: firebase.firestore.FieldValue.serverTimestamp()
           }).catch(console.error);
         }
-        updateCloudStatus('online', 'Cloud Firestore Live ✓');
+        if (hasInitialEvaluationsSnapshot) {
+          updateCloudStatus('online', 'Cloud Firestore Live ✓');
+        } else {
+          updateCloudStatus('connecting', 'Mengunduh Nilai Cloud...');
+        }
       }, err => {
         console.warn('Listener students error:', err);
         updateCloudStatus('error', err.code === 'permission-denied' ? 'Atur Rules Firestore' : 'Koneksi Terbatas');
@@ -2925,6 +2934,7 @@
             refreshAllEvaluationViews();
           }
         }
+        hasInitialEvaluationsSnapshot = true;
         if (!isWritingToCloud) {
           updateCloudStatus('online', 'Cloud Firestore Live ✓');
         }
