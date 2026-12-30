@@ -2482,6 +2482,60 @@
     let dosenFormDirty = false;
     let autoSaveCITimer = null;
     let autoSaveDosenTimer = null;
+    let evaluationsMemoryCache = null;
+
+    function safeSetLocalStorage(key, value) {
+      try {
+        localStorage.setItem(key, value);
+        return true;
+      } catch (err) {
+        console.warn(`[Storage] Gagal menyimpan key ${key} ke localStorage:`, err);
+        return false;
+      }
+    }
+
+    function compactEvaluationsForStorage(data, stripAllSignatures = false) {
+      const compact = {};
+      Object.keys(data || {}).forEach(nim => {
+        const src = data[nim];
+        if (!src || typeof src !== 'object') return;
+        const copy = { ...src };
+        const keepDirtyCI = !stripAllSignatures && nim === activeCINim && ciFormDirty;
+        const keepDirtyDosen = !stripAllSignatures && nim === activeDosenNim && dosenFormDirty;
+        if (!keepDirtyCI && typeof copy.signatureCI === 'string' && copy.signatureCI.length > 0) {
+          delete copy.signatureCI;
+          copy._sigCIStripped = true;
+        }
+        if (!keepDirtyDosen && typeof copy.signatureDosen === 'string' && copy.signatureDosen.length > 0) {
+          delete copy.signatureDosen;
+          copy._sigDOSStripped = true;
+        }
+        compact[nim] = copy;
+      });
+      return compact;
+    }
+
+    function persistEvaluationsToStorage(data) {
+      evaluationsMemoryCache = data;
+      const fullJson = JSON.stringify(data || {});
+      if (safeSetLocalStorage(EVALUATION_STORAGE_KEY, fullJson)) {
+        return true;
+      }
+      // Fallback: Chrome/Safari membatasi kuota localStorage per origin (~5 MB).
+      // Simpan semua nilai, kehadiran, status & metadata tanpa gambar tanda tangan PNG (~180 KB)
+      // sementara gambar tanda tangan tetap dipertahankan di memori & Cloud Firestore.
+      const compact = compactEvaluationsForStorage(data, false);
+      if (safeSetLocalStorage(EVALUATION_STORAGE_KEY, JSON.stringify(compact))) {
+        console.info('[Storage] Menyimpan cache nilai mode ringkas (tanpa TTD base64) agar tidak melebihi kuota browser.');
+        return true;
+      }
+      const ultraCompact = compactEvaluationsForStorage(data, true);
+      if (safeSetLocalStorage(EVALUATION_STORAGE_KEY, JSON.stringify(ultraCompact))) {
+        console.info('[Storage] Menyimpan cache nilai mode ultra-ringkas ke localStorage.');
+        return true;
+      }
+      return false;
+    }
 
     function initFirebaseSync() {
       if (typeof firebase === 'undefined') {
@@ -2659,6 +2713,20 @@
         }
       });
 
+      if (base._sigCIStripped && !base.signatureCI && cloudRec?.signatureCI) {
+        base.signatureCI = cloudRec.signatureCI;
+      }
+      if (base.signatureCI || ciPick.source === cloudRec) {
+        delete base._sigCIStripped;
+      }
+
+      if (base._sigDOSStripped && !base.signatureDosen && cloudRec?.signatureDosen) {
+        base.signatureDosen = cloudRec.signatureDosen;
+      }
+      if (base.signatureDosen || dosenPick.source === cloudRec) {
+        delete base._sigDOSStripped;
+      }
+
       return {
         merged: base,
         changed: ciPick.changedFromLocal || dosenPick.changedFromLocal,
@@ -2708,7 +2776,7 @@
               }).catch(console.error);
             }
             if (!isWritingToCloud) {
-              localStorage.setItem(STUDENTS_STORAGE_KEY, JSON.stringify(cloudData.list));
+              safeSetLocalStorage(STUDENTS_STORAGE_KEY, JSON.stringify(cloudData.list));
               syncAllComponents();
             }
           }
@@ -2748,7 +2816,7 @@
               }).catch(console.error);
             }
             if (!isWritingToCloud) {
-              localStorage.setItem(USERS_STORAGE_KEY, JSON.stringify(cloudData.list));
+              safeSetLocalStorage(USERS_STORAGE_KEY, JSON.stringify(cloudData.list));
               renderUsersTable();
               if (typeof selectLoginRole === 'function') {
                 selectLoginRole(typeof currentSelectedLoginRole !== 'undefined' ? currentSelectedLoginRole : 'CI');
@@ -2780,7 +2848,7 @@
               return;
             }
             if (!isWritingToCloud) {
-              localStorage.setItem(HOSPITALS_STORAGE_KEY, JSON.stringify(cloudData.list));
+              safeSetLocalStorage(HOSPITALS_STORAGE_KEY, JSON.stringify(cloudData.list));
             }
           }
         } else {
@@ -2851,8 +2919,11 @@
         });
 
         if (changed) {
-          localStorage.setItem(EVALUATION_STORAGE_KEY, JSON.stringify(currentEvals));
-          refreshAllEvaluationViews();
+          try {
+            persistEvaluationsToStorage(currentEvals);
+          } finally {
+            refreshAllEvaluationViews();
+          }
         }
         if (!isWritingToCloud) {
           updateCloudStatus('online', 'Cloud Firestore Live ✓');
@@ -2946,14 +3017,14 @@
 
         if (studSnap.exists && Array.isArray(studSnap.data()?.list) && !isLegacyMagang1Data(studSnap.data().list) && studSnap.data().list.length === 72) {
           const cNorm = normalizeLecturerText(JSON.stringify(studSnap.data().list));
-          localStorage.setItem(STUDENTS_STORAGE_KEY, cNorm.value);
+          safeSetLocalStorage(STUDENTS_STORAGE_KEY, cNorm.value);
         }
         if (userSnap.exists && Array.isArray(userSnap.data()?.list) && !isLegacyMagang1Data(userSnap.data().list)) {
           const uNorm = normalizeLecturerText(JSON.stringify(userSnap.data().list));
-          localStorage.setItem(USERS_STORAGE_KEY, uNorm.value);
+          safeSetLocalStorage(USERS_STORAGE_KEY, uNorm.value);
         }
         if (hospSnap.exists && Array.isArray(hospSnap.data()?.list) && !isLegacyMagang1Data(hospSnap.data().list) && hospSnap.data().list.length === 7) {
-          localStorage.setItem(HOSPITALS_STORAGE_KEY, JSON.stringify(hospSnap.data().list));
+          safeSetLocalStorage(HOSPITALS_STORAGE_KEY, JSON.stringify(hospSnap.data().list));
         }
 
         const currentEvals = getStoredData();
@@ -3010,9 +3081,12 @@
           await Promise.all(pushPromises);
         }
 
-        localStorage.setItem(EVALUATION_STORAGE_KEY, JSON.stringify(currentEvals));
-        syncAllComponents();
-        refreshAllEvaluationViews();
+        try {
+          persistEvaluationsToStorage(currentEvals);
+        } finally {
+          syncAllComponents();
+          refreshAllEvaluationViews();
+        }
         updateCloudStatus('online', 'Cloud Firestore Live ✓');
         alert(`✅ Sinkronisasi Berhasil!\n\n• Pembaruan dari Cloud: ${pulledCount} data mahasiswa\n• Pengiriman data lokal ke Cloud: ${pushedCount} bagian nilai`);
       } catch (err) {
@@ -3823,12 +3897,12 @@
       if (!confirm(`🚨 KONFIRMASI TERAKHIR:\n\nApakah Anda benar-benar yakin ingin mengosongkan seluruh data?\n\nSetelah ini data akan menjadi 0. Anda bisa mengisi kembali dengan Impor File Excel atau tombol Reset ke 72 Mhs Asli.`)) return;
 
       // Simpan array kosong secara eksplisit pada key Magang 3
-      localStorage.setItem(STUDENTS_STORAGE_KEY, JSON.stringify([]));
-      localStorage.setItem(HOSPITALS_STORAGE_KEY, JSON.stringify([]));
+      safeSetLocalStorage(STUDENTS_STORAGE_KEY, JSON.stringify([]));
+      safeSetLocalStorage(HOSPITALS_STORAGE_KEY, JSON.stringify([]));
       // Bersihkan juga nilai evaluasi agar bersih 100%
-      localStorage.setItem(EVALUATION_STORAGE_KEY, JSON.stringify({}));
+      persistEvaluationsToStorage({});
       // Kembalikan akun pengguna hanya ke Super Admin
-      localStorage.setItem(USERS_STORAGE_KEY, JSON.stringify([JSON.parse(JSON.stringify(ADMIN_USER))]));
+      safeSetLocalStorage(USERS_STORAGE_KEY, JSON.stringify([JSON.parse(JSON.stringify(ADMIN_USER))]));
 
       renderUsersTable();
       if (typeof selectLoginRole === 'function') {
@@ -5187,6 +5261,12 @@
 
     function clearCISignature() {
       if (ciSigPad) ciSigPad.clear();
+      if (activeCINim) {
+        const cache = getStoredData();
+        if (cache[activeCINim]) {
+          delete cache[activeCINim]._sigCIStripped;
+        }
+      }
       if (typeof refreshActiveMissingCounts === 'function') refreshActiveMissingCounts();
       if (activeCINim) {
         ciFormDirty = true;
@@ -5196,6 +5276,12 @@
 
     function clearDosenSignature() {
       if (dosenSigPad) dosenSigPad.clear();
+      if (activeDosenNim) {
+        const cache = getStoredData();
+        if (cache[activeDosenNim]) {
+          delete cache[activeDosenNim]._sigDOSStripped;
+        }
+      }
       if (typeof refreshActiveMissingCounts === 'function') refreshActiveMissingCounts();
       if (activeDosenNim) {
         dosenFormDirty = true;
@@ -5204,9 +5290,18 @@
     }
 
     function getStoredData() {
+      if (evaluationsMemoryCache && typeof evaluationsMemoryCache === 'object') {
+        return evaluationsMemoryCache;
+      }
       const raw = localStorage.getItem(EVALUATION_STORAGE_KEY);
       if (raw) {
-        try { return JSON.parse(raw); } catch (e) {}
+        try {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === 'object') {
+            evaluationsMemoryCache = parsed;
+            return evaluationsMemoryCache;
+          }
+        } catch (e) {}
       }
       const students = getStudents();
       const init = {};
@@ -5225,13 +5320,16 @@
           signerDosen: '',
         };
       });
-      localStorage.setItem(EVALUATION_STORAGE_KEY, JSON.stringify(init));
-      return init;
+      persistEvaluationsToStorage(init);
+      return evaluationsMemoryCache;
     }
 
     function saveStoredData(data) {
-      localStorage.setItem(EVALUATION_STORAGE_KEY, JSON.stringify(data));
-      renderRekapTable();
+      try {
+        persistEvaluationsToStorage(data);
+      } finally {
+        renderRekapTable();
+      }
     }
 
     function calculateFinal(record) {
@@ -6337,7 +6435,8 @@
       rec.ciUpdatedAt = new Date().toISOString();
       if (ciSigPad && ciSigPad.hasDrawn && ciSigPad.currentDataUrl) {
         rec.signatureCI = ciSigPad.currentDataUrl;
-      } else if (ciSigPad && !ciSigPad.hasDrawn) {
+        delete rec._sigCIStripped;
+      } else if (ciSigPad && !ciSigPad.hasDrawn && !rec._sigCIStripped) {
         rec.signatureCI = null;
       }
 
@@ -6769,7 +6868,8 @@
       rec.dosenUpdatedAt = new Date().toISOString();
       if (dosenSigPad && dosenSigPad.hasDrawn && dosenSigPad.currentDataUrl) {
         rec.signatureDosen = dosenSigPad.currentDataUrl;
-      } else if (dosenSigPad && !dosenSigPad.hasDrawn) {
+        delete rec._sigDOSStripped;
+      } else if (dosenSigPad && !dosenSigPad.hasDrawn && !rec._sigDOSStripped) {
         rec.signatureDosen = null;
       }
 
@@ -7944,6 +8044,8 @@
             refreshActiveMissingCounts();
           }
           if (activeCINim) {
+            const cache = getStoredData();
+            if (cache[activeCINim]) delete cache[activeCINim]._sigCIStripped;
             ciFormDirty = true;
             scheduleCIAutoSave();
           }
@@ -7959,6 +8061,8 @@
             refreshActiveMissingCounts();
           }
           if (activeDosenNim) {
+            const cache = getStoredData();
+            if (cache[activeDosenNim]) delete cache[activeDosenNim]._sigDOSStripped;
             dosenFormDirty = true;
             scheduleDosenAutoSave();
           }
